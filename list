@@ -1,0 +1,143 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import re
+import calendar
+from datetime import datetime
+
+# 페이지 기본 설정 및 블랙 테마 CSS 적용
+st.set_page_config(page_title="실시간 데이터 예측 프로그램", layout="wide")
+st.markdown(
+    """
+    <style>
+    body {
+        background-color: #000000;
+        color: #FFFFFF;
+    }
+    .css-18e3th9 {
+        background-color: #000000;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True
+)
+
+st.title("실시간 데이터 예측 프로그램")
+
+# CSV 파일 업로드 (카카오톡 대화 데이터)
+uploaded_file = st.file_uploader("카카오톡 대화 CSV 파일을 업로드하세요", type=["csv"])
+
+def extract_order_info(message):
+    """
+    메시지 내 주문 정보를 추출합니다.
+    가정: 메시지 포맷은 "업체명 원두종류 숫자 ... 주문" 형태
+    예: "노룰스커피 메인블랜딩 10 디카페인 1 주문!" -> 두 건의 주문이 있을 수 있음.
+    """
+    orders = []
+    if "주문" not in message:
+        return orders
+    tokens = message.split()
+    if len(tokens) < 3:
+        return orders
+    # 첫 번째 토큰을 업체명으로 가정합니다.
+    company = tokens[0]
+    idx = 1
+    while idx < len(tokens):
+        token = tokens[idx]
+        if "주문" in token:
+            break
+        # 다음 토큰이 숫자인 경우 원두종류와 주문량을 추출
+        if idx + 1 < len(tokens) and re.match(r'^\d+(\.\d+)?$', tokens[idx+1]):
+            bean_type = token
+            try:
+                amount = float(tokens[idx+1])
+            except:
+                amount = 0
+            orders.append({
+                "업체": company,
+                "원두종류": bean_type,
+                "주문양": amount
+            })
+            idx += 2
+        else:
+            idx += 1
+    return orders
+
+if uploaded_file is not None:
+    # CSV 파일 읽기 (인코딩 문제 발생 시 cp949 사용)
+    try:
+        df_raw = pd.read_csv(uploaded_file, encoding='utf-8')
+    except Exception as e:
+        df_raw = pd.read_csv(uploaded_file, encoding='cp949')
+    
+    # 'Date' 컬럼을 datetime 형식으로 변환
+    df_raw['Date'] = pd.to_datetime(df_raw['Date'])
+    
+    # 메시지에서 주문 데이터를 추출하여 새로운 리스트에 저장
+    orders_list = []
+    for idx, row in df_raw.iterrows():
+        orders = extract_order_info(row['Message'])
+        for order in orders:
+            order['주문일자'] = row['Date']
+            orders_list.append(order)
+    
+    if orders_list:
+        df_orders = pd.DataFrame(orders_list)
+    else:
+        st.error("주문 정보 추출에 실패했습니다. 메시지 형식을 확인해주세요.")
+    
+    # 주문일자를 기반으로 월별(연월) 컬럼 추가
+    df_orders['연월'] = df_orders['주문일자'].dt.to_period('M')
+    group_order = df_orders.groupby(['업체', '원두종류', '연월'])['주문양'].sum().reset_index()
+    
+    # 업체별, 원두종류별 평균 월 주문량 계산
+    avg_order = group_order.groupby(['업체', '원두종류'])['주문양'].mean().reset_index().rename(columns={'주문양': '평균월주문량'})
+    # 최신 월 주문량 (데이터에 있는 가장 최신 연월)
+    current_month = df_orders['연월'].max()
+    current_order = group_order[group_order['연월'] == current_month][['업체', '원두종류', '주문양']].rename(columns={'주문양': '현재월주문량'})
+    dashboard_df = pd.merge(avg_order, current_order, on=['업체', '원두종류'], how='outer')
+    
+    st.subheader("1. 대시보드")
+    st.write("**업체별 원두 주문 현황 (평균 월 주문량 및 최신 월 주문량, 항목별)**")
+    st.dataframe(dashboard_df)
+    
+    # 최신 월의 1일 소비량 계산 (월 총 주문량 / 해당 월 일수)
+    year = current_month.year
+    month = current_month.month
+    days_in_month = calendar.monthrange(year, month)[1]
+    daily_consumption = group_order[group_order['연월'] == current_month].groupby('업체')['주문양'].sum().reset_index().rename(columns={'주문양': '월주문총합'})
+    daily_consumption['1일소비량'] = daily_consumption['월주문총합'] / days_in_month
+    st.subheader("업체별 1일 원두 소비량")
+    st.dataframe(daily_consumption[['업체', '1일소비량']])
+    
+    # 업체별 재고 산출 (초기 재고 = 1일 소비량 * 30일)
+    daily_consumption['초기재고'] = daily_consumption['1일소비량'] * 30
+    inventory = pd.merge(daily_consumption, daily_consumption[['업체', '월주문총합']], on='업체', how='left')
+    inventory['현재재고'] = inventory['초기재고'] - inventory['월주문총합']
+    st.subheader("업체별 원두 재고량")
+    st.dataframe(inventory[['업체', '현재재고']])
+    
+    # 재고 부족 업체: 재고 < 3kg 또는 예상 재고일수 < 3일
+    inventory['예상재고일수'] = inventory['현재재고'] / inventory['1일소비량']
+    alert_companies = inventory[(inventory['현재재고'] < 3) | (inventory['예상재고일수'] < 3)]
+    st.subheader("주의 업체 리스트 (재고 < 3kg 또는 3일 이내 주문 예상)")
+    st.dataframe(alert_companies[['업체', '현재재고', '예상재고일수']])
+    
+    # 데이터분석 파트: 원두 항목별 월 주문량 및 생두 소비량 (1.2배 적용)
+    st.subheader("2. 데이터분석")
+    st.write("**원두 항목별 월 주문량과 생두 소비량 (1.2배 적용)**")
+    analysis = df_orders.groupby(['원두종류', '연월'])['주문양'].sum().reset_index()
+    st.write("월별 주문량")
+    st.dataframe(analysis)
+    
+    analysis['생두소비량'] = analysis['주문양'] * 1.2
+    st.write("월별 생두 소비량 (1.2배 적용)")
+    st.dataframe(analysis)
+    
+    # 다음달 생두 필요량 예측 (과거 월별 평균 생두 소비량)
+    forecast = analysis.groupby('원두종류')['생두소비량'].mean().reset_index().rename(columns={'생두소비량': '예측생두필요량'})
+    st.subheader("다음달 생두 필요량 예측")
+    st.dataframe(forecast)
+    
+else:
+    st.info("CSV 파일을 업로드 해주세요.")
